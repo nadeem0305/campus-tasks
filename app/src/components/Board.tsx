@@ -88,7 +88,7 @@ function duration(secs: number) {
 
 export default function Board() {
   const { connection } = useConnection();
-  const { publicKey, sendTransaction } = useWallet();
+  const { publicKey, sendTransaction, signTransaction } = useWallet();
   const ghsPerSol = useGhsPerSol();
   const now = useNow();
 
@@ -165,7 +165,7 @@ export default function Board() {
     setBusy(key);
     setNotice(null);
     try {
-      const sig = await sendIx(connection, publicKey, sendTransaction, ...makeIxs(publicKey));
+      const sig = await sendIx(connection, publicKey, { signTransaction, sendTransaction }, ...makeIxs(publicKey));
       setNotice({ text: success, sig });
       await refresh();
       return true;
@@ -189,15 +189,35 @@ export default function Board() {
     ["jobs", "Jobs I took"],
     ...(isArbiter ? ([["disputes", "⚖️ Disputes"]] as [Tab, string][]) : []),
   ];
-  const visible = lists[tab];
+  // A shared link (/?job=<address>) shows that one job at the top.
+  const sharedId = useSyncExternalStore(subscribeNever, readSharedJobId, () => null);
+  const shared = sharedId ? tasks.find((t) => t.address.toBase58() === sharedId) : undefined;
+  const visible = lists[tab].filter((t) => t.address.toBase58() !== sharedId);
+
+  const card = (t: Task, highlight = false) => (
+    <TaskCard
+      key={t.address.toBase58()}
+      task={t}
+      notes={notes[t.address.toBase58()] ?? {}}
+      me={publicKey}
+      isArbiter={isArbiter}
+      now={now}
+      ghsPerSol={ghsPerSol}
+      busy={busy}
+      run={run}
+      highlight={highlight}
+    />
+  );
 
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-16 pt-6 sm:pt-10">
-      <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
+      <header className="mb-5 flex flex-wrap items-center justify-between gap-3 sm:mb-8 sm:gap-4">
         <div className="flex items-center gap-3">
-          <div className="grid size-12 place-items-center rounded-2xl bg-gold text-2xl text-paper">★</div>
+          <div className="grid size-10 place-items-center rounded-2xl bg-gold text-xl text-paper sm:size-12 sm:text-2xl">
+            ★
+          </div>
           <div>
-            <h1 className="text-2xl font-bold tracking-tight">Campus Tasks</h1>
+            <h1 className="text-xl font-bold tracking-tight sm:text-2xl">Campus Tasks</h1>
             <p className="text-sm text-muted">Small jobs. Guaranteed pay.</p>
           </div>
         </div>
@@ -215,12 +235,19 @@ export default function Board() {
         </div>
       </header>
 
-      <ol className="mb-8 grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line sm:grid-cols-4">
+      {/* Phones: one compact scrollable row so the jobs stay near the top. Larger screens: 4 cards. */}
+      <ol className="-mx-4 mb-5 flex gap-2 overflow-x-auto px-4 pb-1 sm:mx-0 sm:mb-8 sm:grid sm:grid-cols-4 sm:gap-px sm:overflow-hidden sm:rounded-2xl sm:border sm:border-line sm:bg-line sm:p-0">
         {HOW_IT_WORKS.map((s) => (
-          <li key={s.n} className="bg-card p-4">
-            <div className="text-xs font-semibold text-brand">STEP {s.n}</div>
-            <div className="mt-1 text-sm font-semibold">{s.title}</div>
-            <div className="mt-0.5 text-xs leading-relaxed text-muted">{s.text}</div>
+          <li
+            key={s.n}
+            className="shrink-0 rounded-full border border-line bg-card px-3 py-1.5 sm:rounded-none sm:border-0 sm:p-4"
+          >
+            <div className="hidden text-xs font-semibold text-brand sm:block">STEP {s.n}</div>
+            <div className="whitespace-nowrap text-xs font-semibold sm:mt-1 sm:whitespace-normal sm:text-sm">
+              <span className="text-brand sm:hidden">{s.n}. </span>
+              {s.title}
+            </div>
+            <div className="mt-0.5 hidden text-xs leading-relaxed text-muted sm:block">{s.text}</div>
           </li>
         ))}
       </ol>
@@ -291,6 +318,24 @@ export default function Board() {
         <ConnectHelp />
       )}
 
+      {sharedId && !loading && (
+        <section className="mb-6">
+          <div className="mb-2 flex items-center justify-between text-sm">
+            <span className="font-semibold">🔗 Job shared with you</span>
+            <button onClick={() => (window.location.search = "")} className="text-muted underline hover:text-ink">
+              See all jobs
+            </button>
+          </div>
+          {shared ? (
+            <ul>{card(shared, true)}</ul>
+          ) : (
+            <p className="rounded-2xl border border-dashed border-line p-5 text-sm text-muted">
+              This job isn&apos;t available anymore. It was probably completed or cancelled. Check the open jobs below.
+            </p>
+          )}
+        </section>
+      )}
+
       <nav className="mb-4 flex flex-wrap gap-2">
         {tabs.map(([key, label]) => (
           <button
@@ -305,7 +350,22 @@ export default function Board() {
       </nav>
 
       {loading ? (
-        <p className="text-muted">Loading jobs…</p>
+        <ul className="flex flex-col gap-3" aria-label="Loading jobs">
+          {[0, 1, 2].map((i) => (
+            <li key={i} className="animate-pulse rounded-2xl border border-line bg-card p-5">
+              <div className="flex justify-between gap-4">
+                <div className="h-5 w-2/3 rounded bg-raised" />
+                <div className="h-5 w-16 rounded bg-raised" />
+              </div>
+              <div className="mt-3 h-3 w-1/2 rounded bg-raised" />
+              <div className="mt-5 grid grid-cols-4 gap-1.5">
+                {[0, 1, 2, 3].map((j) => (
+                  <div key={j} className="h-1.5 rounded-full bg-raised" />
+                ))}
+              </div>
+            </li>
+          ))}
+        </ul>
       ) : visible.length === 0 ? (
         <p className="rounded-2xl border border-dashed border-line p-8 text-center text-muted">
           {tab !== "open" && !publicKey
@@ -318,21 +378,7 @@ export default function Board() {
               }[tab]}
         </p>
       ) : (
-        <ul className="flex flex-col gap-3">
-          {visible.map((t) => (
-            <TaskCard
-              key={t.address.toBase58()}
-              task={t}
-              notes={notes[t.address.toBase58()] ?? {}}
-              me={publicKey}
-              isArbiter={isArbiter}
-              now={now}
-              ghsPerSol={ghsPerSol}
-              busy={busy}
-              run={run}
-            />
-          ))}
-        </ul>
+        <ul className="flex flex-col gap-3">{visible.map((t) => card(t))}</ul>
       )}
 
       <footer className="mt-12 text-center text-xs text-muted">
@@ -347,38 +393,41 @@ function ConnectHelp() {
   const { wallets } = useWallet();
   // Wallet extensions only exist in the browser, so wait until after hydration to look for them.
   const mounted = useSyncExternalStore(subscribeNever, () => true, () => false);
-  if (!mounted) return <div className="mb-8 h-24 rounded-2xl border border-dashed border-line bg-card" />;
+  if (!mounted) return <div className="mb-6 h-16 rounded-2xl border border-dashed border-line bg-card" />;
   const installed = wallets.filter((w) => w.readyState === WalletReadyState.Installed).map((w) => w.adapter.name);
   const isBrave = typeof navigator !== "undefined" && "brave" in navigator;
 
   return (
-    <div className="mb-8 rounded-2xl border border-dashed border-line bg-card p-5 text-sm">
+    <div className="mb-6 rounded-2xl border border-dashed border-line bg-card p-4 text-sm sm:p-5">
       <p>
         <strong>Connect a Solana wallet to post or take jobs.</strong>{" "}
-        <span className="text-muted">Any Solana wallet works. Switch it to Devnet: it&apos;s test money, nothing real is spent.</span>
+        <span className="text-muted">
+          {installed.length > 0 ? (
+            <>
+              Found: <span className="text-ink">{installed.join(", ")}</span>. Set it to Devnet (test money).
+            </>
+          ) : (
+            "No wallet found in this browser yet. Any Solana wallet works, set to Devnet (test money)."
+          )}
+        </span>
       </p>
-      {installed.length > 0 ? (
-        <p className="mt-2 text-muted">
-          Found in this browser: <span className="text-ink">{installed.join(", ")}</span>. Click{" "}
-          <span className="text-ink">Select Wallet</span> above.
-        </p>
-      ) : (
-        <ul className="mt-3 list-disc space-y-1 pl-5 text-muted">
-          <li>
-            <span className="text-ink">No Solana wallet found in this browser.</span> Install one (Phantom, Solflare or
-            Backpack), then <span className="text-ink">refresh this page</span>. Extensions only appear after a refresh.
-          </li>
-          <li>
-            Wallet on your phone? Open this site inside your wallet app&apos;s built-in browser.
-          </li>
-          <li>Already installed? Check the extension is enabled, and that you&apos;re not in an incognito window.</li>
-        </ul>
-      )}
-      <details className="mt-3 text-muted">
-        <summary className="cursor-pointer text-ink">Clicked your wallet but nothing happened?</summary>
+      <details className="mt-2 text-muted">
+        <summary className="cursor-pointer text-ink">Help connecting a wallet</summary>
         <ul className="mt-2 list-disc space-y-1 pl-5">
-          <li>Open your wallet extension and unlock it with your password, then try again.</li>
+          <li>
+            No wallet yet? Install Phantom, Solflare or Backpack, then <span className="text-ink">refresh this page</span>.
+            Extensions only appear after a refresh.
+          </li>
+          <li>On your phone? Open this site inside your wallet app&apos;s built-in browser.</li>
+          <li>Not detected? Check the extension is enabled and you&apos;re not in an incognito window.</li>
+          <li>Clicked your wallet but nothing happened? Unlock the wallet extension with your password and try again.</li>
           <li>Look for a wallet popup hiding behind this window, and click Connect / Approve in it.</li>
+          <li>
+            Wallet says <span className="text-ink">&quot;Request blocked&quot;</span> or{" "}
+            <span className="text-ink">&quot;This dApp could be malicious&quot;</span>? It&apos;s almost always set to
+            Mainnet, where this app doesn&apos;t exist. Switch it to <span className="text-ink">Devnet</span> (Phantom:
+            Settings → Developer Settings → Testnet Mode → Solana Devnet) and try again.
+          </li>
           {isBrave && (
             <li>
               <span className="text-ink">You&apos;re using Brave.</span> Its built-in wallet can block other wallets. Open{" "}
@@ -395,6 +444,7 @@ function ConnectHelp() {
 }
 
 const subscribeNever = () => () => {};
+const readSharedJobId = () => new URLSearchParams(window.location.search).get("job");
 
 function PostTaskForm({
   ghsPerSol,
@@ -537,6 +587,7 @@ function TaskCard({
   ghsPerSol,
   busy,
   run,
+  highlight = false,
 }: {
   task: Task;
   notes: TaskNotes;
@@ -546,9 +597,29 @@ function TaskCard({
   ghsPerSol: number;
   busy: string | null;
   run: Run;
+  highlight?: boolean;
 }) {
   const [pending, setPending] = useState<Action | null>(null);
   const [note, setNote] = useState("");
+  const [shareLabel, setShareLabel] = useState("🔗 Share");
+
+  // Phones: the share sheet (WhatsApp, Telegram, ...). Computers: copy the link.
+  const share = async () => {
+    const url = `${window.location.origin}/?job=${t.address.toBase58()}`;
+    const ghsText = formatGhs(lamportsToSol(t.lamports) * ghsPerSol);
+    const text = `${t.title} (${ghsText}, payment already locked) on Campus Tasks`;
+    try {
+      if (navigator.share && /Android|iPhone|iPad/i.test(navigator.userAgent)) {
+        await navigator.share({ title: t.title, text, url });
+        return;
+      }
+      await navigator.clipboard.writeText(`${text}: ${url}`);
+      setShareLabel("✓ Link copied");
+    } catch {
+      setShareLabel("Couldn't copy");
+    }
+    setTimeout(() => setShareLabel("🔗 Share"), 2000);
+  };
 
   const key = t.address.toBase58();
   const isPoster = !!me && t.poster.equals(me);
@@ -686,7 +757,9 @@ function TaskCard({
     }`;
 
   return (
-    <li className={`rounded-2xl border bg-card p-5 ${disputed ? "border-flag-red/40" : "border-line"}`}>
+    <li
+      className={`rounded-2xl border bg-card p-5 ${disputed ? "border-flag-red/40" : highlight ? "border-gold/60 ring-1 ring-gold/30" : "border-line"}`}
+    >
       <div className="flex items-start justify-between gap-4">
         <div className="min-w-0">
           <h3 className="text-lg font-semibold leading-snug">{t.title}</h3>
@@ -765,13 +838,20 @@ function TaskCard({
         )
       )}
 
-      <p className="mt-3 text-xs text-muted">
-        Posted by {isPoster ? "you" : short(t.poster)}
-        {t.worker && <> · taken by {helper}</>}
-        {t.status !== Status.Disputed && (
-          <> · {toDeadline > 0 ? `due in ${duration(toDeadline)}` : "deadline passed"}</>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+        <p>
+          Posted by {isPoster ? "you" : short(t.poster)}
+          {t.worker && <> · taken by {helper}</>}
+          {t.status !== Status.Disputed && (
+            <> · {toDeadline > 0 ? `due in ${duration(toDeadline)}` : "deadline passed"}</>
+          )}
+        </p>
+        {t.status === Status.Open && toDeadline > 0 && (
+          <button onClick={share} className="rounded-full border border-line px-3 py-1 font-medium text-ink hover:bg-raised">
+            {shareLabel}
+          </button>
         )}
-      </p>
+      </div>
     </li>
   );
 }

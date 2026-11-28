@@ -6,15 +6,21 @@ import {
   Connection,
   LAMPORTS_PER_SOL,
   PublicKey,
+  ComputeBudgetProgram,
   SystemProgram,
   Transaction,
   TransactionInstruction,
+  VersionedTransaction,
 } from "@solana/web3.js";
 
 const PROGRAM_ID_ENV = process.env.NEXT_PUBLIC_PROGRAM_ID;
 export const PROGRAM_CONFIGURED = Boolean(PROGRAM_ID_ENV);
 export const PROGRAM_ID = new PublicKey(PROGRAM_ID_ENV ?? "11111111111111111111111111111111");
-export const RPC_URL = process.env.NEXT_PUBLIC_RPC_URL ?? "https://api.devnet.solana.com";
+// In the browser, Solana requests go through our own server route (src/app/api/rpc), which avoids
+// venue Wi-Fi blocking or rate-limiting the public RPC. Elsewhere (scripts), straight to devnet.
+export const RPC_URL =
+  process.env.NEXT_PUBLIC_RPC_URL ??
+  (typeof window !== "undefined" ? `${window.location.origin}/api/rpc` : "https://api.devnet.solana.com");
 
 // Must match ARBITER in program/lib.rs: the campus moderator wallet that settles disputes.
 const ARBITER_ENV = process.env.NEXT_PUBLIC_ARBITER;
@@ -233,16 +239,49 @@ export async function fetchTaskNotes(connection: Connection, task: Task): Promis
   return notes;
 }
 
+// Enough for any of our instructions plus a memo (create_task uses ~12k). Setting it explicitly is
+// one of the things Phantom recommends so its transaction preview works.
+const COMPUTE_UNIT_LIMIT = 60_000;
+
+export type WalletSender = {
+  signTransaction?: <T extends Transaction | VersionedTransaction>(tx: T) => Promise<T>;
+  sendTransaction: (tx: Transaction, connection: Connection) => Promise<string>;
+};
+
 // Sends instructions in one transaction with the connected wallet and waits for confirmation.
+// Follows Phantom's recommended flow, which avoids its "this dApp could be malicious" warning:
+//   1. simulate on Devnet first, so problems become a clear message before the wallet even opens
+//   2. ask the wallet only to sign
+//   3. send the signed transaction ourselves, through our own RPC, with preflight checks
 export async function sendIx(
   connection: Connection,
   feePayer: PublicKey,
-  sendTransaction: (tx: Transaction, connection: Connection) => Promise<string>,
+  wallet: WalletSender,
   ...instructions: TransactionInstruction[]
 ) {
-  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
-  const tx = new Transaction({ feePayer, blockhash, lastValidBlockHeight }).add(...instructions);
-  const signature = await sendTransaction(tx, connection);
+  const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash("confirmed");
+  const tx = new Transaction({ feePayer, blockhash, lastValidBlockHeight }).add(
+    ComputeBudgetProgram.setComputeUnitLimit({ units: COMPUTE_UNIT_LIMIT }),
+    ...instructions,
+  );
+
+  const sim = await connection.simulateTransaction(new VersionedTransaction(tx.compileMessage()), {
+    sigVerify: false,
+    commitment: "confirmed",
+  });
+  if (sim.value.err)
+    throw new Error(`Simulation failed: ${JSON.stringify(sim.value.err)} ${(sim.value.logs ?? []).join(" ")}`);
+
+  let signature: string;
+  if (wallet.signTransaction) {
+    const signed = await wallet.signTransaction(tx);
+    signature = await connection.sendRawTransaction(signed.serialize(), {
+      preflightCommitment: "confirmed",
+      maxRetries: 3,
+    });
+  } else {
+    signature = await wallet.sendTransaction(tx, connection); // wallets that can't sign without sending
+  }
   await waitForConfirmation(connection, signature, lastValidBlockHeight);
   return signature;
 }
@@ -301,12 +340,12 @@ export function friendlyError(e: unknown): string {
   if (has(/WalletNotReady|not (been )?installed/i))
     return "That wallet isn't installed in this browser. Install it, then refresh this page.";
   if (has(/user rejected|rejected the request|denied|declined|cancell?ed by user|WalletWindowClosed/i))
-    return "You cancelled it in your wallet. Nothing was sent.";
+    return "You cancelled it in your wallet, so nothing was sent. If your wallet showed a red \"could be malicious\" warning, it is probably set to Mainnet: switch it to Devnet and try again.";
   if (has(/WalletConnection|WalletNotConnected|wallet.*(locked|not connected)/i))
     return "Couldn't connect to your wallet. Unlock it, make sure it's set to Devnet, and try again.";
   if (has(/program that does not exist|ProgramAccountNotFound|invalid program/i))
     return "The escrow program wasn't found. Make sure your wallet is switched to Devnet.";
-  if (has(/insufficient (funds|lamports)|no record of a prior credit|\b0x1\b/i))
+  if (has(/insufficient (funds|lamports)|no record of a prior credit|AccountNotFound|\b0x1\b/i))
     return "Not enough SOL in this wallet on Devnet. Get free test SOL at faucet.solana.com, then try again.";
   if (has(/blockhash not found|block height exceeded|expired|didn't confirm/i))
     return "The network took too long and the transaction expired. Nothing was charged. Please try again.";

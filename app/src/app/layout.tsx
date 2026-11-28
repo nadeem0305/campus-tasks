@@ -13,9 +13,25 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
+const description =
+  "Post a small campus job. Your payment is locked on Solana until the work is done. Not done? A moderator decides.";
+
+// Vercel sets VERCEL_PROJECT_PRODUCTION_URL, so share previews get absolute image URLs.
+const siteUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL
+  ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+  : "http://localhost:3000";
+
 export const metadata: Metadata = {
-  title: "Campus Tasks",
-  description: "Post small campus jobs, lock the payment in escrow on Solana, pay when it's done.",
+  metadataBase: new URL(siteUrl),
+  title: "Campus Tasks: small jobs, guaranteed pay",
+  description,
+  openGraph: {
+    title: "Campus Tasks: small jobs, guaranteed pay",
+    description,
+    siteName: "Campus Tasks",
+    type: "website",
+  },
+  twitter: { card: "summary_large_image", title: "Campus Tasks: small jobs, guaranteed pay", description },
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
