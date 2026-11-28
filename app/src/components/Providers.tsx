@@ -14,6 +14,7 @@ import { NightlyWalletAdapter } from "@solana/wallet-adapter-nightly";
 import { LedgerWalletAdapter } from "@solana/wallet-adapter-ledger";
 import "@solana/wallet-adapter-react-ui/styles.css";
 import { RPC_URL, WALLET_ERROR_EVENT, friendlyError } from "@/lib/program";
+import { demoWallets } from "@/lib/demoWallet";
 
 // Any wallet that supports the Wallet Standard (Phantom, Solflare, Backpack, OKX, Glow, ...) is
 // detected automatically. The adapters below add wallets that only support the older connection
@@ -30,6 +31,7 @@ export default function Providers({ children }: { children: React.ReactNode }) {
       new Coin98WalletAdapter(),
       new NightlyWalletAdapter(),
       new LedgerWalletAdapter(),
+      ...demoWallets(), // localhost demo recording only, see src/lib/demoWallet.ts
     ],
     [],
   );

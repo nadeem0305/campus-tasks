@@ -690,7 +690,7 @@ function TaskCard({
   } else if (t.status === Status.Done) {
     if (isPoster) {
       if (reviewLeft > 0) {
-        hint = `${helper} says it's done. Check the proof below. If you do nothing, they're paid automatically in ${duration(reviewLeft)}.`;
+        hint = `${helper} says it's done. Check the proof below. If you do nothing, they can collect the payment themselves in ${duration(reviewLeft)}.`;
         actions.push(approve);
         actions.push({
           label: "⚠️ It's not done",
