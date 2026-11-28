@@ -183,12 +183,6 @@ export function decodeTask(address: PublicKey, raw: Uint8Array): Task | null {
   };
 }
 
-// Calls onChange whenever any Task account changes, so other wallets' actions show up live.
-export function watchTasks(connection: Connection, onChange: () => void) {
-  const id = connection.onProgramAccountChange(PROGRAM_ID, onChange, { commitment: "confirmed" });
-  return () => void connection.removeProgramAccountChangeListener(id);
-}
-
 export async function fetchTasks(connection: Connection): Promise<Task[]> {
   const accounts = await connection.getProgramAccounts(PROGRAM_ID, {
     filters: [{ dataSize: TASK_SPACE }],
@@ -206,23 +200,33 @@ export const MAX_NOTE = 200;
 const NOTE_PREFIX = { contact: "contact: ", proof: "done: ", dispute: "dispute: " } as const;
 export type NoteKind = keyof typeof NOTE_PREFIX;
 
+// Each note is tagged with its author's address ("done: <address>|text"), so when a job changes
+// hands, the previous worker's notes aren't shown as the new worker's.
 export const memoIx = (signer: PublicKey, kind: NoteKind, text: string) =>
   new TransactionInstruction({
     programId: MEMO_PROGRAM_ID,
     keys: [r(signer, true)],
-    data: Buffer.from(NOTE_PREFIX[kind] + text, "utf8"),
+    data: Buffer.from(`${NOTE_PREFIX[kind]}${signer.toBase58()}|${text}`, "utf8"),
   });
 
 export type TaskNotes = Partial<Record<NoteKind, string>>;
 
 // Reads the latest note of each kind from the task's transaction history (newest first).
-export async function fetchTaskNotes(connection: Connection, task: PublicKey): Promise<TaskNotes> {
+// Worker notes only count if written by the current worker, complaints only if written by the poster.
+export async function fetchTaskNotes(connection: Connection, task: Task): Promise<TaskNotes> {
+  const author: Record<NoteKind, string | undefined> = {
+    contact: task.worker?.toBase58(),
+    proof: task.worker?.toBase58(),
+    dispute: task.poster.toBase58(),
+  };
   const notes: TaskNotes = {};
-  for (const sig of await connection.getSignaturesForAddress(task, { limit: 25 })) {
+  for (const sig of await connection.getSignaturesForAddress(task.address, { limit: 25 })) {
     for (const memo of sig.memo?.split("; ") ?? []) {
       const text = memo.replace(/^\[\d+\]\s*/, "");
       for (const kind of Object.keys(NOTE_PREFIX) as NoteKind[]) {
-        if (text.startsWith(NOTE_PREFIX[kind]) && !notes[kind]) notes[kind] = text.slice(NOTE_PREFIX[kind].length);
+        if (!text.startsWith(NOTE_PREFIX[kind]) || notes[kind]) continue;
+        const [by, ...rest] = text.slice(NOTE_PREFIX[kind].length).split("|");
+        if (by === author[kind]) notes[kind] = rest.join("|");
       }
     }
   }
@@ -239,9 +243,21 @@ export async function sendIx(
   const { blockhash, lastValidBlockHeight } = await connection.getLatestBlockhash();
   const tx = new Transaction({ feePayer, blockhash, lastValidBlockHeight }).add(...instructions);
   const signature = await sendTransaction(tx, connection);
-  const result = await connection.confirmTransaction({ signature, blockhash, lastValidBlockHeight }, "confirmed");
-  if (result.value.err) throw new Error(`Transaction failed: ${JSON.stringify(result.value.err)}`);
+  await waitForConfirmation(connection, signature, lastValidBlockHeight);
   return signature;
+}
+
+// Polls over plain HTTP instead of web3.js's WebSocket-based confirmTransaction,
+// because campus / venue networks often block WebSockets.
+async function waitForConfirmation(connection: Connection, signature: string, lastValidBlockHeight: number) {
+  for (;;) {
+    const [status] = (await connection.getSignatureStatuses([signature])).value;
+    if (status?.err) throw new Error(`Transaction failed: ${JSON.stringify(status.err)}`);
+    if (status?.confirmationStatus === "confirmed" || status?.confirmationStatus === "finalized") return;
+    if ((await connection.getBlockHeight("confirmed")) > lastValidBlockHeight)
+      throw new Error("The network didn't confirm the transaction in time. Please try again.");
+    await new Promise((r) => setTimeout(r, 1000));
+  }
 }
 
 // Same order as TaskError in program/lib.rs (codes 6000, 6001, ...).

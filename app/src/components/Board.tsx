@@ -34,7 +34,6 @@ import {
   sendIx,
   short,
   solToLamports,
-  watchTasks,
   withdrawTaskIx,
 } from "@/lib/program";
 import { formatGhs, formatSol, useGhsPerSol } from "@/lib/price";
@@ -110,7 +109,7 @@ export default function Board() {
               (t.status === Status.Disputed && ARBITER?.equals(publicKey))),
         );
         const entries = await Promise.all(
-          relevant.map(async (t) => [t.address.toBase58(), await fetchTaskNotes(connection, t.address)] as const),
+          relevant.map(async (t) => [t.address.toBase58(), await fetchTaskNotes(connection, t)] as const),
         );
         setNotes(Object.fromEntries(entries));
       }
@@ -121,21 +120,16 @@ export default function Board() {
     }
   }, [connection, publicKey]);
 
-  // Load now, reload when any job changes on-chain (live), and every 15s as a fallback.
+  // Load now, then poll every 10s while the tab is visible (plain HTTP: venue networks often block WebSockets).
   useEffect(() => {
     if (!PROGRAM_CONFIGURED) return;
-    let timer = setTimeout(refresh, 0);
-    const unwatch = watchTasks(connection, () => {
-      clearTimeout(timer);
-      timer = setTimeout(refresh, 800);
-    });
-    const id = setInterval(refresh, 15_000);
+    const first = setTimeout(refresh, 0);
+    const id = setInterval(() => !document.hidden && refresh(), 10_000);
     return () => {
-      unwatch();
-      clearTimeout(timer);
+      clearTimeout(first);
       clearInterval(id);
     };
-  }, [connection, refresh]);
+  }, [refresh]);
 
   const run: Run = async (key, success, makeIxs) => {
     if (!publicKey) {
