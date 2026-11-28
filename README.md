@@ -32,25 +32,46 @@ account the program owns.
 ### The Task lifecycle
 
 ```
-            create_task (poster locks SOL)
-                     │
-                     ▼
-   cancel_task ◄── OPEN ──► accept_task (worker)
- (full refund)        │
-                      ▼
-                   TAKEN ──► mark_done (worker) ──► DONE
-                      │                              │
-                      └──────── approve_task ◄───────┘
-                               (poster: SOL → worker, account closed)
+  create_task (poster locks SOL, sets a deadline)
+        │
+        ▼
+      OPEN ──accept_task──► TAKEN ──mark_done (+ proof)──► DONE ──approve_task──► PAID
+        │                   │  │                            │  └─(review period over) claim_payment──► PAID
+   cancel_task       withdraw_task  reclaim_task        dispute_task (+ reason)
+   (refund)          (back to OPEN) (deadline passed,        │
+                                     refund)                 ▼
+                                                         DISPUTED ──resolve_dispute (moderator)──► PAID or REFUNDED
 ```
 
-| Instruction    | Who signs | Allowed when    | What happens                                                    |
-| -------------- | --------- | --------------- | --------------------------------------------------------------- |
-| `create_task`  | poster    | –               | Creates the Task account and moves the payment into it          |
-| `accept_task`  | worker    | Open            | Records the worker. You can't take your own task                |
-| `mark_done`    | worker    | Taken           | Tells the poster the job is finished                            |
-| `approve_task` | poster    | Taken or Done   | Sends the payment to the worker, closes the account (rent → poster) |
-| `cancel_task`  | poster    | Open            | Closes the account, payment + rent go back to the poster        |
+Every path ends with the Task account closed and the money with either the poster or the worker.
+Nothing can get stuck.
+
+| Instruction       | Who signs | Allowed when                            | What happens                                              |
+| ----------------- | --------- | --------------------------------------- | --------------------------------------------------------- |
+| `create_task`     | poster    | deadline in the future                  | Creates the Task account and locks the payment in it      |
+| `accept_task`     | worker    | Open, before deadline, not own job      | Records the worker                                        |
+| `withdraw_task`   | worker    | Taken                                   | Worker gives the job back, it's Open again                |
+| `mark_done`       | worker    | Taken                                   | Starts the poster's review period (`REVIEW_PERIOD_SECS`)  |
+| `approve_task`    | poster    | Taken or Done                           | Pays the worker, closes the account                       |
+| `dispute_task`    | poster    | Done, within the review period          | Freezes the money for the moderator                       |
+| `cancel_task`     | poster    | Open                                    | Full refund                                               |
+| `reclaim_task`    | poster    | Taken and the deadline has passed       | Full refund (worker didn't deliver in time)               |
+| `claim_payment`   | worker    | Done and the review period is over      | Pays the worker (poster went silent)                      |
+| `resolve_dispute` | moderator | Disputed                                | Pays the worker or refunds the poster                     |
+
+### Who protects whom
+
+| What goes wrong                                    | What happens                                                        |
+| -------------------------------------------------- | ------------------------------------------------------------------- |
+| Worker says "done" but it isn't                    | Poster disputes during review; moderator reads the proof and refunds |
+| Worker takes the job and disappears                | After the deadline, poster takes a full refund                      |
+| Worker can't do it after all                       | Worker gives it back; it's open for someone else                    |
+| Poster never approves good work                    | After the review period, worker collects the payment themselves     |
+| Poster disputes good work to avoid paying          | Moderator reads both notes and pays the worker                      |
+| Nobody takes the job                               | Poster cancels for a full refund                                    |
+
+The moderator (`ARBITER` in `program/lib.rs`) is one trusted wallet, for example the SRC. It can only
+settle jobs that are in dispute, and only by paying the recorded worker or refunding the poster.
 
 ### Files
 
@@ -107,14 +128,15 @@ Open http://localhost:3000.
 2. **Post (15s):** Poster wallet posts "Print my assignment, bring it to Hall 3" for 0.1 SOL. Show the balance drop: the money is locked, not sent.
 3. **Take (15s):** Switch to the worker wallet → Open jobs → Take this job → Mark as done.
 4. **Approve (15s):** Poster → My posts → Approve & pay. Worker balance goes up. Click "View on Solana Explorer".
-5. **Refund (15s):** Post another job, cancel it, show the full refund.
+5. **"What if they lie?" (30s):** Pre-stage a job where the worker marked it done with fake proof. Poster clicks "It's not done", then switch to the moderator wallet → ⚖️ Disputes → Refund the poster.
 6. **Close (30s):** Why it matters for campus life, what's next (below).
 
 ## Known limits → "what's next" slide
 
-- **Poster never approves:** the worker is stuck. Next: a deadline after which a `mark_done` task auto-pays the worker, plus dispute resolution by a trusted campus moderator (e.g. the SRC).
-- **Worker takes a job and disappears:** next: poster can reclaim after a deadline.
-- **SOL price moves:** next: pay in USDC (stablecoin) and show amounts in cedis.
+- **One moderator is a single point of trust.** Next: a panel of moderators who vote, or reputation-staked jurors.
+- **Notes are public.** Next: private chat off-chain, with only a hash of the proof stored on-chain.
+- **Review period is 3 minutes for the demo.** Real use: 24–48 hours (`REVIEW_PERIOD_SECS`).
+- **SOL price moves.** Next: pay in USDC (stablecoin); the app already shows prices in cedis.
 - Ratings and reputation for helpers, campus-only login, mobile app (Solana Mobile / Seeker).
 
 ## Deploying the frontend (Sunday)

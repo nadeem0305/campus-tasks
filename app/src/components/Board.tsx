@@ -1,14 +1,17 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
+  ARBITER,
   MAX_DESCRIPTION,
   MAX_NOTE,
   MAX_TITLE,
+  NoteKind,
   PROGRAM_CONFIGURED,
+  REVIEW_PERIOD_SECS,
   Status,
   Task,
   TaskNotes,
@@ -16,7 +19,9 @@ import {
   approveTaskIx,
   byteLength,
   cancelTaskIx,
+  claimPaymentIx,
   createTaskIx,
+  disputeTaskIx,
   explorerTx,
   fetchTaskNotes,
   fetchTasks,
@@ -24,12 +29,14 @@ import {
   lamportsToSol,
   markDoneIx,
   memoIx,
+  reclaimTaskIx,
+  resolveDisputeIx,
   sendIx,
   short,
   solToLamports,
   watchTasks,
+  withdrawTaskIx,
 } from "@/lib/program";
-import { CATEGORIES, CategoryId, splitCategory, withCategory } from "@/lib/categories";
 import { formatGhs, formatSol, useGhsPerSol } from "@/lib/price";
 
 const WalletMultiButton = dynamic(
@@ -37,20 +44,46 @@ const WalletMultiButton = dynamic(
   { ssr: false },
 );
 
-type Tab = "open" | "posted" | "jobs";
+type Tab = "open" | "posted" | "jobs" | "disputes";
 type Run = (key: string, success: string, makeIxs: (me: PublicKey) => TransactionInstruction[]) => Promise<boolean>;
 
 const HOW_IT_WORKS = [
-  { icon: "🔒", title: "Post & lock", text: "Your payment is locked on Solana. Not sent yet." },
-  { icon: "🙋", title: "Someone takes it", text: "A student picks up the job." },
-  { icon: "✅", title: "They do the job", text: "They mark it done and leave proof." },
-  { icon: "💸", title: "You approve, they get paid", text: "Nobody took it? Cancel for a full refund." },
+  { n: 1, title: "Post & lock", text: "Your payment is locked on Solana, not sent." },
+  { n: 2, title: "A student takes it", text: "They must finish before your deadline." },
+  { n: 3, title: "They show proof", text: "They mark it done and say what they did." },
+  { n: 4, title: "You approve or dispute", text: "Wrong? A campus moderator decides." },
 ];
+
+const DEADLINES = [
+  { label: "10 min", secs: 10 * 60 },
+  { label: "1 hour", secs: 3600 },
+  { label: "3 hours", secs: 3 * 3600 },
+  { label: "1 day", secs: 86400 },
+  { label: "3 days", secs: 3 * 86400 },
+];
+
+const nowSecs = () => Math.floor(Date.now() / 1000);
+
+// Current time in seconds, ticking every second (drives the countdowns). 0 while prerendering.
+const subscribeToClock = (tick: () => void) => {
+  const id = setInterval(tick, 1000);
+  return () => clearInterval(id);
+};
+const useNow = () => useSyncExternalStore(subscribeToClock, nowSecs, () => 0);
+
+function duration(secs: number) {
+  const s = Math.max(0, Math.round(secs));
+  if (s >= 86400) return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+  if (s >= 3600) return `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+  if (s >= 60) return `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`;
+  return `${s}s`;
+}
 
 export default function Board() {
   const { connection } = useConnection();
   const { publicKey, sendTransaction } = useWallet();
   const ghsPerSol = useGhsPerSol();
+  const now = useNow();
 
   const [tasks, setTasks] = useState<Task[]>([]);
   const [notes, setNotes] = useState<Record<string, TaskNotes>>({});
@@ -59,7 +92,8 @@ export default function Board() {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; sig?: string; error?: boolean } | null>(null);
   const [tab, setTab] = useState<Tab>("open");
-  const [filter, setFilter] = useState<CategoryId | "all">("all");
+
+  const isArbiter = !!publicKey && !!ARBITER?.equals(publicKey);
 
   const refresh = useCallback(async () => {
     try {
@@ -67,12 +101,16 @@ export default function Board() {
       setTasks(all);
       if (publicKey) {
         setBalance((await connection.getBalance(publicKey)) / 1e9);
-        // Notes only matter to the two people on a job that's in progress.
-        const mine = all.filter(
-          (t) => t.status !== Status.Open && (t.poster.equals(publicKey) || t.worker?.equals(publicKey)),
+        // Notes are only shown to the people involved in a job (and the moderator for disputes).
+        const relevant = all.filter(
+          (t) =>
+            t.status !== Status.Open &&
+            (t.poster.equals(publicKey) ||
+              t.worker?.equals(publicKey) ||
+              (t.status === Status.Disputed && ARBITER?.equals(publicKey))),
         );
         const entries = await Promise.all(
-          mine.map(async (t) => [t.address.toBase58(), await fetchTaskNotes(connection, t.address)] as const),
+          relevant.map(async (t) => [t.address.toBase58(), await fetchTaskNotes(connection, t.address)] as const),
         );
         setNotes(Object.fromEntries(entries));
       }
@@ -119,22 +157,25 @@ export default function Board() {
     }
   };
 
-  const isMine = (t: Task) => !!publicKey && t.poster.equals(publicKey);
-  const isMyJob = (t: Task) => !!publicKey && !!t.worker?.equals(publicKey);
   const lists: Record<Tab, Task[]> = {
-    open: tasks.filter((t) => t.status === Status.Open),
-    posted: tasks.filter(isMine),
-    jobs: tasks.filter(isMyJob),
+    open: tasks.filter((t) => t.status === Status.Open && t.deadline > now),
+    posted: publicKey ? tasks.filter((t) => t.poster.equals(publicKey)) : [],
+    jobs: publicKey ? tasks.filter((t) => t.worker?.equals(publicKey)) : [],
+    disputes: tasks.filter((t) => t.status === Status.Disputed),
   };
-  const visible = lists[tab].filter(
-    (t) => tab !== "open" || filter === "all" || splitCategory(t.description).category.id === filter,
-  );
+  const tabs: [Tab, string][] = [
+    ["open", "Open jobs"],
+    ["posted", "My posts"],
+    ["jobs", "Jobs I took"],
+    ...(isArbiter ? ([["disputes", "⚖️ Disputes"]] as [Tab, string][]) : []),
+  ];
+  const visible = lists[tab];
 
   return (
     <div className="mx-auto w-full max-w-3xl px-4 pb-16 pt-6 sm:pt-10">
       <header className="mb-8 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-3">
-          <div className="grid size-12 place-items-center rounded-2xl bg-ink text-2xl text-gold">★</div>
+          <div className="grid size-12 place-items-center rounded-2xl bg-gold text-2xl text-paper">★</div>
           <div>
             <h1 className="text-2xl font-bold tracking-tight">Campus Tasks</h1>
             <p className="text-sm text-muted">Small jobs. Guaranteed pay.</p>
@@ -144,8 +185,9 @@ export default function Board() {
           <WalletMultiButton />
           {publicKey && balance !== null && (
             <span className="text-xs text-muted">
+              {isArbiter && <span className="mr-1 font-semibold text-gold">Moderator ·</span>}
               {formatSol(balance)} · ≈ {formatGhs(balance * ghsPerSol)} ·{" "}
-              <a className="underline" href="https://faucet.solana.com" target="_blank" rel="noreferrer">
+              <a className="underline hover:text-ink" href="https://faucet.solana.com" target="_blank" rel="noreferrer">
                 get test SOL
               </a>
             </span>
@@ -153,20 +195,18 @@ export default function Board() {
         </div>
       </header>
 
-      <ol className="mb-8 grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {HOW_IT_WORKS.map((s, i) => (
-          <li key={s.title} className="rounded-2xl border border-line bg-card p-3">
-            <div className="text-xl">{s.icon}</div>
-            <div className="mt-1 text-sm font-semibold">
-              {i + 1}. {s.title}
-            </div>
-            <div className="text-xs text-muted">{s.text}</div>
+      <ol className="mb-8 grid grid-cols-2 gap-px overflow-hidden rounded-2xl border border-line bg-line sm:grid-cols-4">
+        {HOW_IT_WORKS.map((s) => (
+          <li key={s.n} className="bg-card p-4">
+            <div className="text-xs font-semibold text-brand">STEP {s.n}</div>
+            <div className="mt-1 text-sm font-semibold">{s.title}</div>
+            <div className="mt-0.5 text-xs leading-relaxed text-muted">{s.text}</div>
           </li>
         ))}
       </ol>
 
       {!PROGRAM_CONFIGURED && (
-        <div className="mb-6 rounded-2xl border border-gold bg-gold-soft p-4 text-sm">
+        <div className="mb-6 rounded-2xl border border-gold/40 bg-gold/10 p-4 text-sm">
           The escrow program is not connected yet. Put its program ID in <code>app/.env.local</code> as{" "}
           <code>NEXT_PUBLIC_PROGRAM_ID=...</code> and restart the dev server.
         </div>
@@ -174,7 +214,7 @@ export default function Board() {
 
       {notice && (
         <div
-          className={`mb-6 flex items-start justify-between gap-3 rounded-2xl p-4 text-sm ${notice.error ? "bg-red-50 text-flag-red" : "bg-emerald-50 text-brand-dark"}`}
+          className={`mb-6 flex items-start justify-between gap-3 rounded-2xl border p-4 text-sm ${notice.error ? "border-flag-red/30 bg-flag-red/10 text-flag-red" : "border-brand/30 bg-brand/10 text-brand"}`}
         >
           <span>
             {notice.text}{" "}
@@ -195,9 +235,9 @@ export default function Board() {
           ghsPerSol={ghsPerSol}
           disabled={!PROGRAM_CONFIGURED || busy !== null}
           posting={busy === "post"}
-          onPost={(title, description, sol, ghs) =>
+          onPost={(title, details, sol, ghs, deadlineSecs) =>
             run("post", `Posted "${title}". ${formatGhs(ghs)} is locked in escrow until you approve.`, (me) => [
-              createTaskIx(me, BigInt(Date.now()), solToLamports(sol), title, description),
+              createTaskIx(me, BigInt(Date.now()), solToLamports(sol), nowSecs() + deadlineSecs, title, details),
             ])
           }
         />
@@ -209,17 +249,11 @@ export default function Board() {
       )}
 
       <nav className="mb-4 flex flex-wrap gap-2">
-        {(
-          [
-            ["open", "Open jobs"],
-            ["posted", "My posts"],
-            ["jobs", "Jobs I took"],
-          ] as const
-        ).map(([key, label]) => (
+        {tabs.map(([key, label]) => (
           <button
             key={key}
             onClick={() => setTab(key)}
-            className={`rounded-full px-4 py-2 text-sm font-medium transition ${tab === key ? "bg-ink text-paper" : "border border-line bg-card hover:border-ink"}`}
+            className={`rounded-full px-4 py-2 text-sm font-medium transition ${tab === key ? "bg-ink text-paper" : "border border-line bg-card text-muted hover:text-ink"}`}
           >
             {label}
             {lists[key].length > 0 && <span className="ml-1.5 opacity-60">{lists[key].length}</span>}
@@ -227,31 +261,18 @@ export default function Board() {
         ))}
       </nav>
 
-      {tab === "open" && (
-        <div className="mb-4 flex flex-wrap gap-2">
-          {[{ id: "all" as const, label: "All", emoji: "" }, ...CATEGORIES].map((c) => (
-            <button
-              key={c.id}
-              onClick={() => setFilter(c.id)}
-              className={`rounded-full px-3 py-1 text-xs font-medium ${filter === c.id ? "bg-gold text-ink" : "bg-card text-muted hover:text-ink"}`}
-            >
-              {c.emoji} {c.label}
-            </button>
-          ))}
-        </div>
-      )}
-
       {loading ? (
         <p className="text-muted">Loading jobs…</p>
       ) : visible.length === 0 ? (
         <p className="rounded-2xl border border-dashed border-line p-8 text-center text-muted">
           {tab !== "open" && !publicKey
             ? "Connect your wallet to see your jobs."
-            : tab === "open"
-              ? "No open jobs right now. Post the first one!"
-              : tab === "posted"
-                ? "You haven't posted any jobs yet."
-                : "You haven't taken any jobs yet. Check Open jobs."}
+            : {
+                open: "No open jobs right now. Post the first one!",
+                posted: "You haven't posted any jobs yet.",
+                jobs: "You haven't taken any jobs yet. Check Open jobs.",
+                disputes: "No disputes to settle. 🎉",
+              }[tab]}
         </p>
       ) : (
         <ul className="flex flex-col gap-3">
@@ -261,6 +282,8 @@ export default function Board() {
               task={t}
               notes={notes[t.address.toBase58()] ?? {}}
               me={publicKey}
+              isArbiter={isArbiter}
+              now={now}
               ghsPerSol={ghsPerSol}
               busy={busy}
               run={run}
@@ -270,7 +293,7 @@ export default function Board() {
       )}
 
       <footer className="mt-12 text-center text-xs text-muted">
-        Running on Solana devnet · test money only · payments held by an on-chain escrow program
+        Solana devnet · test money only · payments held by an on-chain escrow program
       </footer>
     </div>
   );
@@ -285,67 +308,56 @@ function PostTaskForm({
   ghsPerSol: number;
   disabled: boolean;
   posting: boolean;
-  onPost: (title: string, description: string, sol: number, ghs: number) => Promise<boolean>;
+  onPost: (title: string, details: string, sol: number, ghs: number, deadlineSecs: number) => Promise<boolean>;
 }) {
-  const [category, setCategory] = useState<CategoryId>("print");
   const [title, setTitle] = useState("");
   const [details, setDetails] = useState("");
   const [ghs, setGhs] = useState("20");
+  const [deadline, setDeadline] = useState(3 * 3600);
 
   const cedis = Number(ghs);
   const sol = Number((cedis / ghsPerSol).toFixed(6));
-  const description = withCategory(category, details.trim());
   const valid =
-    title.trim().length > 0 && byteLength(title) <= MAX_TITLE && byteLength(description) <= MAX_DESCRIPTION && sol > 0;
+    title.trim().length > 0 && byteLength(title) <= MAX_TITLE && byteLength(details) <= MAX_DESCRIPTION && sol > 0;
+
+  const chip = (active: boolean) =>
+    `rounded-full border px-3 py-1 text-sm transition ${active ? "border-ink bg-ink text-paper" : "border-line text-muted hover:text-ink"}`;
 
   return (
     <form
-      className="mb-8 flex flex-col gap-4 rounded-2xl border border-line bg-card p-5 shadow-sm"
+      className="mb-8 flex flex-col gap-4 rounded-2xl border border-line bg-card p-5"
       onSubmit={async (e) => {
         e.preventDefault();
         if (!valid) return;
-        if (await onPost(title.trim(), description, sol, cedis)) {
+        if (await onPost(title.trim(), details.trim(), sol, cedis, deadline)) {
           setTitle("");
           setDetails("");
         }
       }}
     >
       <h2 className="text-lg font-semibold">Post a job</h2>
-
-      <div className="flex flex-wrap gap-2">
-        {CATEGORIES.map((c) => (
-          <button
-            type="button"
-            key={c.id}
-            onClick={() => setCategory(c.id)}
-            className={`rounded-full border px-3 py-1.5 text-sm ${category === c.id ? "border-ink bg-ink text-paper" : "border-line hover:border-ink"}`}
-          >
-            {c.emoji} {c.label}
-          </button>
-        ))}
-      </div>
-
       <input
-        className="rounded-xl border border-line bg-paper px-4 py-3 outline-none focus:border-brand"
+        className="rounded-xl border border-line bg-paper px-4 py-3 outline-none placeholder:text-muted/70 focus:border-brand"
         placeholder='What do you need? e.g. "Print my assignment and bring it to Hall 3"'
         maxLength={MAX_TITLE}
         value={title}
         onChange={(e) => setTitle(e.target.value)}
       />
       <textarea
-        className="rounded-xl border border-line bg-paper px-4 py-3 outline-none focus:border-brand"
-        placeholder="Details: where, when, anything the helper needs to know. Don't put phone numbers here, it's public."
-        maxLength={MAX_DESCRIPTION - 12}
+        className="rounded-xl border border-line bg-paper px-4 py-3 outline-none placeholder:text-muted/70 focus:border-brand"
+        placeholder="Details: where, when, what counts as done. Don't put phone numbers here, it's public."
+        maxLength={MAX_DESCRIPTION}
         rows={2}
         value={details}
         onChange={(e) => setDetails(e.target.value)}
       />
 
-      <div className="flex flex-wrap items-center gap-3">
-        <label className="flex items-center gap-2 rounded-xl border border-line bg-paper px-3 py-2 focus-within:border-brand">
-          <span className="text-sm font-medium">GH₵</span>
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="w-20 text-sm text-muted">Pay</span>
+        <label className="flex items-center gap-2 rounded-xl border border-line bg-paper px-3 py-1.5 focus-within:border-brand">
+          <span className="text-sm text-muted">GH₵</span>
           <input
-            className="w-20 bg-transparent text-lg font-semibold outline-none"
+            className="w-16 bg-transparent text-lg font-semibold outline-none"
             type="number"
             min="1"
             step="1"
@@ -354,20 +366,30 @@ function PostTaskForm({
           />
         </label>
         {[10, 20, 50, 100].map((v) => (
-          <button
-            type="button"
-            key={v}
-            onClick={() => setGhs(String(v))}
-            className="rounded-full border border-line px-3 py-1 text-sm hover:border-ink"
-          >
+          <button type="button" key={v} onClick={() => setGhs(String(v))} className={chip(ghs === String(v))}>
             {v}
           </button>
         ))}
-        <span className="text-xs text-muted">= {formatSol(sol || 0)} locked</span>
+        <span className="text-xs text-muted">= {formatSol(sol || 0)}</span>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="w-20 text-sm text-muted">Done within</span>
+        {DEADLINES.map((d) => (
+          <button type="button" key={d.secs} onClick={() => setDeadline(d.secs)} className={chip(deadline === d.secs)}>
+            {d.label}
+          </button>
+        ))}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
+        <p className="text-xs text-muted">
+          If nobody finishes in time, you get your money back. Cancel any time before someone takes it.
+        </p>
         <button
           type="submit"
           disabled={disabled || !valid}
-          className="ml-auto rounded-full bg-brand px-5 py-2.5 font-semibold text-white transition hover:bg-brand-dark disabled:opacity-40"
+          className="rounded-full bg-brand px-5 py-2.5 font-semibold text-paper transition hover:bg-brand-dark disabled:opacity-40"
         >
           {posting ? "Waiting for wallet…" : "🔒 Post & lock payment"}
         </button>
@@ -376,37 +398,32 @@ function PostTaskForm({
   );
 }
 
-function hintFor(t: Task, isPoster: boolean, isWorker: boolean) {
-  const worker = t.worker ? short(t.worker) : "";
-  if (t.status === Status.Open)
-    return isPoster
-      ? "Waiting for someone to take it. You can cancel any time for a full refund."
-      : "The payment is already locked, so you're guaranteed to get paid once the poster approves.";
-  if (t.status === Status.Taken)
-    return isWorker
-      ? "You're on it. When you're finished, mark it done and say what you did."
-      : isPoster
-        ? `${worker} is working on it. You'll be asked to approve once they mark it done.`
-        : "Someone is already working on this.";
-  return isPoster
-    ? `${worker} says it's done. Check the work first, then approve to release the payment.`
-    : isWorker
-      ? "Waiting for the poster to check and approve. The payment stays locked for you."
-      : "Waiting for approval.";
-}
+type Action = { label: string; kind?: "primary" | "secondary" | "danger"; note?: NoteKind; ixs: (me: PublicKey) => TransactionInstruction[]; success: string };
 
-function timeAgo(unix: number) {
-  const s = Math.max(0, Date.now() / 1000 - unix);
-  if (s < 60) return "just now";
-  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
-  return `${Math.floor(s / 86400)} d ago`;
-}
+const NOTE_PROMPT: Record<NoteKind, { label: string; placeholder: string; required: boolean }> = {
+  contact: {
+    label: "Leave a note for the poster (optional)",
+    placeholder: 'e.g. "On my way, I\'ll be at Hall 3 by 4pm. Telegram: @kofi"',
+    required: false,
+  },
+  proof: {
+    label: "What did you do? This is your proof if there's a dispute.",
+    placeholder: 'e.g. "Left it with the Hall 3 porter at 3:40pm" or a link to a photo',
+    required: true,
+  },
+  dispute: {
+    label: "What's wrong? The moderator will read this.",
+    placeholder: 'e.g. "Nothing was delivered to Hall 3, the porter has nothing"',
+    required: true,
+  },
+};
 
 function TaskCard({
   task: t,
   notes,
   me,
+  isArbiter,
+  now,
   ghsPerSol,
   busy,
   run,
@@ -414,157 +431,248 @@ function TaskCard({
   task: Task;
   notes: TaskNotes;
   me: PublicKey | null;
+  isArbiter: boolean;
+  now: number;
   ghsPerSol: number;
   busy: string | null;
   run: Run;
 }) {
-  const [noteFor, setNoteFor] = useState<"accept" | "done" | null>(null);
+  const [pending, setPending] = useState<Action | null>(null);
   const [note, setNote] = useState("");
 
   const key = t.address.toBase58();
   const isPoster = !!me && t.poster.equals(me);
   const isWorker = !!me && !!t.worker?.equals(me);
-  const sol = lamportsToSol(t.lamports);
-  const ghs = formatGhs(sol * ghsPerSol);
-  const { category, details } = splitCategory(t.description);
-  const step = t.status + 1; // Posted=1, Taken=2, Done=3 (Paid=4 closes the job)
+  const ghs = formatGhs(lamportsToSol(t.lamports) * ghsPerSol);
+  const helper = isWorker ? "you" : t.worker ? short(t.worker) : "";
+  const toDeadline = t.deadline - now;
+  const reviewLeft = t.doneAt + REVIEW_PERIOD_SECS - now;
 
-  const withNote = (kind: "contact" | "proof", m: PublicKey, ix: TransactionInstruction) =>
-    note.trim() ? [ix, memoIx(m, kind, note.trim())] : [ix];
+  // What this person can do right now, and what the card should tell them.
+  let hint = "";
+  const actions: Action[] = [];
+  const approve: Action = {
+    label: `💸 Approve & pay ${ghs}`,
+    ixs: () => [approveTaskIx(t)],
+    success: `Approved. ${ghs} was sent to ${helper}. Job closed.`,
+  };
 
-  const submitNote = async () => {
-    const ok =
-      noteFor === "accept"
-        ? await run(key, `You took "${t.title}". Do the job, then mark it done.`, (m) =>
-            withNote("contact", m, acceptTaskIx(t.address, m)),
-          )
-        : await run(key, "Marked as done. The poster will check and approve.", (m) =>
-            withNote("proof", m, markDoneIx(t.address, m)),
-          );
+  if (t.status === Status.Open) {
+    if (isPoster) {
+      hint = "Waiting for a helper. You can cancel any time for a full refund.";
+      actions.push({ label: "Cancel & refund", kind: "danger", ixs: () => [cancelTaskIx(t)], success: `Cancelled. ${ghs} was refunded to you.` });
+    } else if (toDeadline <= 0) {
+      hint = "This job's deadline has passed.";
+    } else {
+      hint = "The payment is already locked, so you're guaranteed to be paid for doing the job.";
+      if (me)
+        actions.push({
+          label: "🙋 Take this job",
+          note: "contact",
+          ixs: (m) => [acceptTaskIx(t, m)],
+          success: `You took "${t.title}". Finish it within ${duration(toDeadline)}, then mark it done.`,
+        });
+    }
+  } else if (t.status === Status.Taken) {
+    if (isWorker) {
+      hint =
+        toDeadline > 0
+          ? `Finish within ${duration(toDeadline)}, then mark it done with proof. Can't make it? Give it back so someone else can.`
+          : "The deadline has passed. Mark it done now if you finished, or the poster can take a refund.";
+      actions.push({
+        label: "✅ Mark as done",
+        note: "proof",
+        ixs: (m) => [markDoneIx(t, m)],
+        success: "Marked as done. The poster will review your work.",
+      });
+      actions.push({
+        label: "Give it back",
+        kind: "secondary",
+        ixs: (m) => [withdrawTaskIx(t, m)],
+        success: "You gave the job back. It's open for someone else.",
+      });
+    } else if (isPoster) {
+      if (toDeadline > 0) {
+        hint = `${helper} is working on it. Due in ${duration(toDeadline)}.`;
+        actions.push({ ...approve, kind: "secondary" });
+      } else {
+        hint = `${helper} missed the deadline. You can take your money back, or approve if they actually did it.`;
+        actions.push({
+          label: `↩️ Get my ${ghs} back`,
+          kind: "danger",
+          ixs: () => [reclaimTaskIx(t)],
+          success: `Refunded. ${ghs} is back in your wallet.`,
+        });
+        actions.push({ ...approve, kind: "secondary" });
+      }
+    } else hint = "Someone is working on this.";
+  } else if (t.status === Status.Done) {
+    if (isPoster) {
+      if (reviewLeft > 0) {
+        hint = `${helper} says it's done. Check the proof below. If you do nothing, they're paid automatically in ${duration(reviewLeft)}.`;
+        actions.push(approve);
+        actions.push({
+          label: "⚠️ It's not done",
+          kind: "danger",
+          note: "dispute",
+          ixs: () => [disputeTaskIx(t)],
+          success: "Dispute opened. The campus moderator will review it. The money stays locked until then.",
+        });
+      } else {
+        hint = "Your review time is over, so the helper can now collect the payment.";
+        actions.push(approve);
+      }
+    } else if (isWorker) {
+      if (reviewLeft > 0) hint = `The poster is reviewing your work. If they don't respond, you can collect in ${duration(reviewLeft)}.`;
+      else {
+        hint = "The poster didn't respond in time. The payment is yours to collect.";
+        actions.push({
+          label: `💸 Collect ${ghs}`,
+          ixs: () => [claimPaymentIx(t)],
+          success: `Collected. ${ghs} is in your wallet.`,
+        });
+      }
+    } else hint = "Waiting for the poster to review.";
+  } else if (t.status === Status.Disputed) {
+    if (isArbiter) {
+      hint = "Read both sides below, then decide who gets the money.";
+      actions.push({
+        label: `Pay the helper ${ghs}`,
+        ixs: (m) => [resolveDisputeIx(t, m, true)],
+        success: `Settled: ${ghs} paid to the helper.`,
+      });
+      actions.push({
+        label: "Refund the poster",
+        kind: "danger",
+        ixs: (m) => [resolveDisputeIx(t, m, false)],
+        success: `Settled: ${ghs} refunded to the poster.`,
+      });
+    } else hint = "A campus moderator is reviewing this job. The money stays locked until they decide.";
+  }
+
+  const confirm = async (a: Action) => {
+    const text = note.trim();
+    const ok = await run(key, a.success, (m) => {
+      const ixs = a.ixs(m);
+      return a.note && text ? [...ixs, memoIx(m, a.note, text)] : ixs;
+    });
     if (ok) {
-      setNoteFor(null);
+      setPending(null);
       setNote("");
     }
   };
 
-  const actions: { label: string; onClick: () => void; danger?: boolean }[] = [];
-  if (me && t.status === Status.Open && !isPoster) actions.push({ label: "🙋 Take this job", onClick: () => setNoteFor("accept") });
-  if (t.status === Status.Open && isPoster)
-    actions.push({
-      label: "Cancel & refund",
-      danger: true,
-      onClick: () => run(key, `Cancelled. ${ghs} was refunded to you.`, (m) => [cancelTaskIx(t.address, m)]),
-    });
-  if (t.status === Status.Taken && isWorker) actions.push({ label: "✅ Mark as done", onClick: () => setNoteFor("done") });
-  if ((t.status === Status.Taken || t.status === Status.Done) && isPoster && t.worker)
-    actions.push({
-      label: `💸 Approve & pay ${ghs}`,
-      onClick: () =>
-        run(key, `Approved. ${ghs} was sent to ${short(t.worker!)}. Job closed.`, (m) => [
-          approveTaskIx(t.address, m, t.worker!),
-        ]),
-    });
+  const steps = ["Posted", "Taken", "Done", "Paid"];
+  const reached = t.status === Status.Disputed ? 3 : t.status + 1;
+  const disputed = t.status === Status.Disputed;
+
+  const button = (kind: Action["kind"] = "primary") =>
+    `rounded-full px-4 py-2 text-sm font-semibold transition disabled:opacity-40 ${
+      kind === "danger"
+        ? "border border-flag-red/50 text-flag-red hover:bg-flag-red/10"
+        : kind === "secondary"
+          ? "border border-line text-ink hover:bg-raised"
+          : "bg-brand text-paper hover:bg-brand-dark"
+    }`;
 
   return (
-    <li className="rounded-2xl border border-line bg-card p-5 shadow-sm">
-      <div className="flex gap-4">
-        <div className="grid size-12 shrink-0 place-items-center rounded-xl bg-gold-soft text-2xl">{category.emoji}</div>
-        <div className="min-w-0 flex-1">
-          <div className="flex items-start justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-xs font-medium uppercase tracking-wide text-muted">{category.label}</p>
-              <h3 className="text-lg font-semibold leading-snug">{t.title}</h3>
-            </div>
-            <div className="shrink-0 text-right">
-              <div className="text-xl font-bold text-brand">{ghs}</div>
-              <div className="text-xs text-muted">{formatSol(sol)} locked</div>
-            </div>
-          </div>
-          {details && <p className="mt-1 text-sm text-muted">{details}</p>}
-
-          <div className="mt-4 grid grid-cols-4 gap-1.5">
-            {["Posted", "Taken", "Done", "Paid"].map((label, i) => (
-              <div key={label}>
-                <div className={`h-1.5 rounded-full ${i < step ? "bg-brand" : "bg-line"}`} />
-                <div className={`mt-1 text-[11px] ${i < step ? "font-medium text-ink" : "text-muted"}`}>{label}</div>
-              </div>
-            ))}
-          </div>
-
-          <p className="mt-3 text-sm">{hintFor(t, isPoster, isWorker)}</p>
-
-          {(notes.contact || notes.proof) && (
-            <div className="mt-3 flex flex-col gap-2 text-sm">
-              {notes.contact && (
-                <div className="rounded-xl bg-paper px-3 py-2">
-                  <span className="font-medium">👋 Helper&apos;s note:</span> {notes.contact}
-                </div>
-              )}
-              {notes.proof && (
-                <div className="rounded-xl bg-gold-soft px-3 py-2">
-                  <span className="font-medium">✅ Proof of work:</span> <Linkify text={notes.proof} />
-                </div>
-              )}
-            </div>
-          )}
-
-          {noteFor ? (
-            <div className="mt-4 flex flex-col gap-2 rounded-xl border border-line bg-paper p-3">
-              <label className="text-sm font-medium">
-                {noteFor === "accept"
-                  ? "Leave a note for the poster (optional)"
-                  : "What did you do? Add proof (optional)"}
-              </label>
-              <input
-                autoFocus
-                className="rounded-lg border border-line bg-card px-3 py-2 text-sm outline-none focus:border-brand"
-                placeholder={
-                  noteFor === "accept"
-                    ? 'e.g. "On my way, I\'ll be at Hall 3 by 4pm. Telegram: @kofi"'
-                    : 'e.g. "Left it with the Hall 3 porter" or a link to a photo'
-                }
-                maxLength={MAX_NOTE}
-                value={note}
-                onChange={(e) => setNote(e.target.value)}
-              />
-              <p className="text-xs text-muted">Notes are public on the blockchain. Don&apos;t share phone numbers.</p>
-              <div className="flex gap-2">
-                <button
-                  disabled={busy !== null}
-                  onClick={submitNote}
-                  className="rounded-full bg-brand px-4 py-2 text-sm font-semibold text-white hover:bg-brand-dark disabled:opacity-40"
-                >
-                  {busy === key ? "Waiting for wallet…" : noteFor === "accept" ? "Take this job" : "Mark as done"}
-                </button>
-                <button onClick={() => setNoteFor(null)} className="px-3 text-sm text-muted hover:text-ink">
-                  Back
-                </button>
-              </div>
-            </div>
-          ) : (
-            actions.length > 0 && (
-              <div className="mt-4 flex flex-wrap gap-2">
-                {actions.map((a) => (
-                  <button
-                    key={a.label}
-                    disabled={busy !== null}
-                    onClick={a.onClick}
-                    className={`rounded-full px-4 py-2 text-sm font-semibold transition disabled:opacity-40 ${a.danger ? "border border-flag-red text-flag-red hover:bg-red-50" : "bg-brand text-white hover:bg-brand-dark"}`}
-                  >
-                    {busy === key ? "Waiting for wallet…" : a.label}
-                  </button>
-                ))}
-              </div>
-            )
-          )}
-
-          <p className="mt-3 text-xs text-muted">
-            Posted by {isPoster ? "you" : short(t.poster)}
-            {t.worker && <> · taken by {isWorker ? "you" : short(t.worker)}</>} · {timeAgo(t.createdAt)}
-          </p>
+    <li className={`rounded-2xl border bg-card p-5 ${disputed ? "border-flag-red/40" : "border-line"}`}>
+      <div className="flex items-start justify-between gap-4">
+        <div className="min-w-0">
+          <h3 className="text-lg font-semibold leading-snug">{t.title}</h3>
+          {t.description && <p className="mt-1 text-sm text-muted">{t.description}</p>}
+        </div>
+        <div className="shrink-0 text-right">
+          <div className="text-xl font-bold text-brand">{ghs}</div>
+          <div className="text-xs text-muted">🔒 {formatSol(lamportsToSol(t.lamports))}</div>
         </div>
       </div>
+
+      <div className="mt-4 grid grid-cols-4 gap-1.5">
+        {steps.map((label, i) => {
+          const on = i < reached;
+          const red = disputed && i === 2;
+          return (
+            <div key={label}>
+              <div className={`h-1.5 rounded-full ${red ? "bg-flag-red" : on ? "bg-brand" : "bg-line"}`} />
+              <div className={`mt-1 text-[11px] ${red ? "font-medium text-flag-red" : on ? "text-ink" : "text-muted"}`}>
+                {red ? "Disputed" : label}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {hint && <p className="mt-3 text-sm">{hint}</p>}
+
+      {(notes.contact || notes.proof || notes.dispute) && (
+        <div className="mt-3 flex flex-col gap-2 text-sm">
+          {notes.contact && <Note label="👋 Helper's note" text={notes.contact} />}
+          {notes.proof && <Note label="✅ Helper's proof" text={notes.proof} tone="brand" />}
+          {notes.dispute && <Note label="⚠️ Poster's complaint" text={notes.dispute} tone="red" />}
+        </div>
+      )}
+
+      {pending ? (
+        <div className="mt-4 flex flex-col gap-2 rounded-xl border border-line bg-paper p-3">
+          <label className="text-sm font-medium">{NOTE_PROMPT[pending.note!].label}</label>
+          <input
+            autoFocus
+            className="rounded-lg border border-line bg-card px-3 py-2 text-sm outline-none placeholder:text-muted/70 focus:border-brand"
+            placeholder={NOTE_PROMPT[pending.note!].placeholder}
+            maxLength={MAX_NOTE}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+          <p className="text-xs text-muted">Notes are public on the blockchain. Don&apos;t share phone numbers.</p>
+          <div className="flex gap-2">
+            <button
+              disabled={busy !== null || (NOTE_PROMPT[pending.note!].required && !note.trim())}
+              onClick={() => confirm(pending)}
+              className={button(pending.kind)}
+            >
+              {busy === key ? "Waiting for wallet…" : pending.label}
+            </button>
+            <button onClick={() => setPending(null)} className="px-3 text-sm text-muted hover:text-ink">
+              Back
+            </button>
+          </div>
+        </div>
+      ) : (
+        actions.length > 0 && (
+          <div className="mt-4 flex flex-wrap gap-2">
+            {actions.map((a) => (
+              <button
+                key={a.label}
+                disabled={busy !== null}
+                onClick={() => (a.note ? setPending(a) : confirm(a))}
+                className={button(a.kind)}
+              >
+                {busy === key ? "Waiting for wallet…" : a.label}
+              </button>
+            ))}
+          </div>
+        )
+      )}
+
+      <p className="mt-3 text-xs text-muted">
+        Posted by {isPoster ? "you" : short(t.poster)}
+        {t.worker && <> · taken by {helper}</>}
+        {t.status !== Status.Disputed && (
+          <> · {toDeadline > 0 ? `due in ${duration(toDeadline)}` : "deadline passed"}</>
+        )}
+      </p>
     </li>
+  );
+}
+
+function Note({ label, text, tone }: { label: string; text: string; tone?: "brand" | "red" }) {
+  const style =
+    tone === "brand" ? "border-brand/30 bg-brand/10" : tone === "red" ? "border-flag-red/30 bg-flag-red/10" : "border-line bg-paper";
+  return (
+    <div className={`rounded-xl border px-3 py-2 ${style}`}>
+      <span className="font-medium">{label}:</span> <Linkify text={text} />
+    </div>
   );
 }
 

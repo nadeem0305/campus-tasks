@@ -1,19 +1,23 @@
 @import "tailwindcss";
 
-/* Campus Tasks palette: warm paper background, ink text, Ghana-flag accents. */
+/* Campus Tasks dark palette: near-black surfaces, warm off-white text, Ghana-flag accents. */
 @theme inline {
-  --color-paper: #faf6ee;
-  --color-card: #ffffff;
-  --color-ink: #1c1a16;
-  --color-muted: #6b6559;
-  --color-line: #e7dfcf;
-  --color-brand: #0b6e4f;
-  --color-brand-dark: #08543c;
-  --color-gold: #f2b705;
-  --color-gold-soft: #fdf1c7;
-  --color-flag-red: #c8102e;
+  --color-paper: #0b0c0e; /* page background */
+  --color-card: #15171b; /* cards and inputs */
+  --color-raised: #1d2026; /* hover / nested surfaces */
+  --color-ink: #eeeae2; /* main text */
+  --color-muted: #8f8a80; /* secondary text */
+  --color-line: #2a2e35; /* borders */
+  --color-brand: #2ebd7a; /* green: money, primary actions */
+  --color-brand-dark: #24a067;
+  --color-gold: #f3c443; /* gold: waiting / attention */
+  --color-flag-red: #f05a5a; /* red: disputes, cancel */
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+}
+
+html {
+  color-scheme: dark;
 }
 
 body {
@@ -24,12 +28,14 @@ body {
 
 /* Wallet button in brand colors instead of the library's default purple. */
 .wallet-adapter-button-trigger {
-  background: var(--color-ink) !important;
+  background: var(--color-brand) !important;
+  color: var(--color-paper) !important;
   border-radius: 999px !important;
   height: 44px !important;
   font-family: inherit !important;
   font-size: 15px !important;
+  font-weight: 600 !important;
 }
 .wallet-adapter-button-trigger:not([disabled]):hover {
-  background: var(--color-brand) !important;
+  background: var(--color-brand-dark) !important;
 }
