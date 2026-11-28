@@ -1,0 +1,35 @@
+@import "tailwindcss";
+
+/* Campus Tasks palette: warm paper background, ink text, Ghana-flag accents. */
+@theme inline {
+  --color-paper: #faf6ee;
+  --color-card: #ffffff;
+  --color-ink: #1c1a16;
+  --color-muted: #6b6559;
+  --color-line: #e7dfcf;
+  --color-brand: #0b6e4f;
+  --color-brand-dark: #08543c;
+  --color-gold: #f2b705;
+  --color-gold-soft: #fdf1c7;
+  --color-flag-red: #c8102e;
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--color-paper);
+  color: var(--color-ink);
+  font-family: var(--font-geist-sans), system-ui, sans-serif;
+}
+
+/* Wallet button in brand colors instead of the library's default purple. */
+.wallet-adapter-button-trigger {
+  background: var(--color-ink) !important;
+  border-radius: 999px !important;
+  height: 44px !important;
+  font-family: inherit !important;
+  font-size: 15px !important;
+}
+.wallet-adapter-button-trigger:not([disabled]):hover {
+  background: var(--color-brand) !important;
+}
