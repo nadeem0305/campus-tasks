@@ -2,6 +2,7 @@
 
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { WalletReadyState } from "@solana/wallet-adapter-base";
 import { useConnection, useWallet } from "@solana/wallet-adapter-react";
 import type { PublicKey, TransactionInstruction } from "@solana/web3.js";
 import {
@@ -10,7 +11,9 @@ import {
   MAX_NOTE,
   MAX_TITLE,
   NoteKind,
+  POSTING_COST_SOL,
   PROGRAM_CONFIGURED,
+  WALLET_ERROR_EVENT,
   REVIEW_PERIOD_SECS,
   Status,
   Task,
@@ -44,7 +47,12 @@ const WalletMultiButton = dynamic(
 );
 
 type Tab = "open" | "posted" | "jobs" | "disputes";
-type Run = (key: string, success: string, makeIxs: (me: PublicKey) => TransactionInstruction[]) => Promise<boolean>;
+type Run = (
+  key: string,
+  success: string,
+  makeIxs: (me: PublicKey) => TransactionInstruction[],
+  needsSol?: number,
+) => Promise<boolean>;
 
 const HOW_IT_WORKS = [
   { n: 1, title: "Post & lock", text: "Your payment is locked on Solana, not sent." },
@@ -91,6 +99,7 @@ export default function Board() {
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ text: string; sig?: string; error?: boolean } | null>(null);
   const [tab, setTab] = useState<Tab>("open");
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const isArbiter = !!publicKey && !!ARBITER?.equals(publicKey);
 
@@ -98,6 +107,7 @@ export default function Board() {
     try {
       const all = await fetchTasks(connection);
       setTasks(all);
+      setLoadError(null);
       if (publicKey) {
         setBalance((await connection.getBalance(publicKey)) / 1e9);
         // Notes are only shown to the people involved in a job (and the moderator for disputes).
@@ -114,11 +124,19 @@ export default function Board() {
         setNotes(Object.fromEntries(entries));
       }
     } catch (e) {
-      setNotice({ text: `Could not load jobs: ${friendlyError(e)}`, error: true });
+      // Shown as its own banner so it doesn't wipe out the result of something the user just did.
+      setLoadError(friendlyError(e));
     } finally {
       setLoading(false);
     }
   }, [connection, publicKey]);
+
+  // Wallet problems (connect failed, wallet not installed, ...) are raised in Providers.
+  useEffect(() => {
+    const show = (e: Event) => setNotice({ text: (e as CustomEvent<string>).detail, error: true });
+    window.addEventListener(WALLET_ERROR_EVENT, show);
+    return () => window.removeEventListener(WALLET_ERROR_EVENT, show);
+  }, []);
 
   // Load now, then poll every 10s while the tab is visible (plain HTTP: venue networks often block WebSockets).
   useEffect(() => {
@@ -131,9 +149,17 @@ export default function Board() {
     };
   }, [refresh]);
 
-  const run: Run = async (key, success, makeIxs) => {
+  const run: Run = async (key, success, makeIxs, needsSol = 0.0001) => {
     if (!publicKey) {
       setNotice({ text: "Connect your wallet first.", error: true });
+      return false;
+    }
+    // Catch "not enough SOL" before the wallet opens, instead of a confusing wallet error.
+    if (balance !== null && balance < needsSol) {
+      setNotice({
+        text: `This needs about ${formatSol(needsSol)} but your wallet has ${formatSol(balance)} on Devnet. Get free test SOL at faucet.solana.com.`,
+        error: true,
+      });
       return false;
     }
     setBusy(key);
@@ -206,8 +232,31 @@ export default function Board() {
         </div>
       )}
 
+      {loadError && (
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-gold/40 bg-gold/10 p-4 text-sm">
+          <span>
+            <strong>Couldn&apos;t load the latest jobs.</strong> {loadError} Retrying automatically.
+          </span>
+          <button onClick={refresh} className="rounded-full border border-gold/60 px-3 py-1 font-medium hover:bg-gold/20">
+            Retry now
+          </button>
+        </div>
+      )}
+
+      {publicKey && balance !== null && balance < 0.01 && (
+        <div className="mb-6 rounded-2xl border border-gold/40 bg-gold/10 p-4 text-sm">
+          <strong>Your wallet has {formatSol(balance)} on Devnet.</strong> You need a little SOL for network fees. Make
+          sure your wallet is switched to <strong>Devnet</strong>, then get free test SOL at{" "}
+          <a className="underline" href="https://faucet.solana.com" target="_blank" rel="noreferrer">
+            faucet.solana.com
+          </a>{" "}
+          using this address: <code className="break-all text-xs">{publicKey.toBase58()}</code>
+        </div>
+      )}
+
       {notice && (
         <div
+          role={notice.error ? "alert" : "status"}
           className={`mb-6 flex items-start justify-between gap-3 rounded-2xl border p-4 text-sm ${notice.error ? "border-flag-red/30 bg-flag-red/10 text-flag-red" : "border-brand/30 bg-brand/10 text-brand"}`}
         >
           <span>
@@ -230,16 +279,16 @@ export default function Board() {
           disabled={!PROGRAM_CONFIGURED || busy !== null}
           posting={busy === "post"}
           onPost={(title, details, sol, ghs, deadlineSecs) =>
-            run("post", `Posted "${title}". ${formatGhs(ghs)} is locked in escrow until you approve.`, (me) => [
-              createTaskIx(me, BigInt(Date.now()), solToLamports(sol), nowSecs() + deadlineSecs, title, details),
-            ])
+            run(
+              "post",
+              `Posted "${title}". ${formatGhs(ghs)} is locked in escrow until you approve.`,
+              (me) => [createTaskIx(me, BigInt(Date.now()), solToLamports(sol), nowSecs() + deadlineSecs, title, details)],
+              sol + POSTING_COST_SOL,
+            )
           }
         />
       ) : (
-        <div className="mb-8 rounded-2xl border border-dashed border-line bg-card p-5 text-sm">
-          <strong>Connect a wallet to post or take jobs.</strong>{" "}
-          <span className="text-muted">Use Phantom set to Devnet. It&apos;s test money, nothing real is spent.</span>
-        </div>
+        <ConnectHelp />
       )}
 
       <nav className="mb-4 flex flex-wrap gap-2">
@@ -293,6 +342,60 @@ export default function Board() {
   );
 }
 
+// Shown before a wallet is connected: which wallets this browser has, and what to do if none.
+function ConnectHelp() {
+  const { wallets } = useWallet();
+  // Wallet extensions only exist in the browser, so wait until after hydration to look for them.
+  const mounted = useSyncExternalStore(subscribeNever, () => true, () => false);
+  if (!mounted) return <div className="mb-8 h-24 rounded-2xl border border-dashed border-line bg-card" />;
+  const installed = wallets.filter((w) => w.readyState === WalletReadyState.Installed).map((w) => w.adapter.name);
+  const isBrave = typeof navigator !== "undefined" && "brave" in navigator;
+
+  return (
+    <div className="mb-8 rounded-2xl border border-dashed border-line bg-card p-5 text-sm">
+      <p>
+        <strong>Connect a Solana wallet to post or take jobs.</strong>{" "}
+        <span className="text-muted">Any Solana wallet works. Switch it to Devnet: it&apos;s test money, nothing real is spent.</span>
+      </p>
+      {installed.length > 0 ? (
+        <p className="mt-2 text-muted">
+          Found in this browser: <span className="text-ink">{installed.join(", ")}</span>. Click{" "}
+          <span className="text-ink">Select Wallet</span> above.
+        </p>
+      ) : (
+        <ul className="mt-3 list-disc space-y-1 pl-5 text-muted">
+          <li>
+            <span className="text-ink">No Solana wallet found in this browser.</span> Install one (Phantom, Solflare or
+            Backpack), then <span className="text-ink">refresh this page</span>. Extensions only appear after a refresh.
+          </li>
+          <li>
+            Wallet on your phone? Open this site inside your wallet app&apos;s built-in browser.
+          </li>
+          <li>Already installed? Check the extension is enabled, and that you&apos;re not in an incognito window.</li>
+        </ul>
+      )}
+      <details className="mt-3 text-muted">
+        <summary className="cursor-pointer text-ink">Clicked your wallet but nothing happened?</summary>
+        <ul className="mt-2 list-disc space-y-1 pl-5">
+          <li>Open your wallet extension and unlock it with your password, then try again.</li>
+          <li>Look for a wallet popup hiding behind this window, and click Connect / Approve in it.</li>
+          {isBrave && (
+            <li>
+              <span className="text-ink">You&apos;re using Brave.</span> Its built-in wallet can block other wallets. Open{" "}
+              <code className="text-ink">brave://settings/wallet</code> and set{" "}
+              <span className="text-ink">Default Solana wallet</span> to{" "}
+              <span className="text-ink">Extensions (no fallback)</span>, then refresh this page.
+            </li>
+          )}
+          <li>Still stuck? A red message above will say what your wallet reported.</li>
+        </ul>
+      </details>
+    </div>
+  );
+}
+
+const subscribeNever = () => () => {};
+
 function PostTaskForm({
   ghsPerSol,
   disabled,
@@ -311,8 +414,19 @@ function PostTaskForm({
 
   const cedis = Number(ghs);
   const sol = Number((cedis / ghsPerSol).toFixed(6));
-  const valid =
-    title.trim().length > 0 && byteLength(title) <= MAX_TITLE && byteLength(details) <= MAX_DESCRIPTION && sol > 0;
+  // The first thing stopping the post, in plain words (null = ready to post).
+  const problem = !title.trim()
+    ? "Add a title to post your job."
+    : byteLength(title) > MAX_TITLE
+      ? "The title is too long. Keep it under 64 characters."
+      : byteLength(details) > MAX_DESCRIPTION
+        ? "The details are too long. Keep them under 256 characters."
+        : !Number.isFinite(cedis) || cedis <= 0
+          ? "Enter how much you'll pay, in cedis."
+          : cedis > 10_000
+            ? "That's a lot for a campus job. Keep it under GH₵ 10,000."
+            : null;
+  const valid = problem === null && sol > 0;
 
   const chip = (active: boolean) =>
     `rounded-full border px-3 py-1 text-sm transition ${active ? "border-ink bg-ink text-paper" : "border-line text-muted hover:text-ink"}`;
@@ -377,8 +491,10 @@ function PostTaskForm({
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-3 border-t border-line pt-4">
-        <p className="text-xs text-muted">
-          If nobody finishes in time, you get your money back. Cancel any time before someone takes it.
+        <p className={`text-xs ${problem && title ? "text-gold" : "text-muted"}`}>
+          {problem && title
+            ? problem
+            : "If nobody finishes in time, you get your money back. Cancel any time before someone takes it."}
         </p>
         <button
           type="submit"

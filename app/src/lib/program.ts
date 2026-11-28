@@ -260,36 +260,81 @@ async function waitForConfirmation(connection: Connection, signature: string, la
   }
 }
 
-// Same order as TaskError in program/lib.rs (codes 6000, 6001, ...).
-const ERRORS = [
-  "Payment must be more than zero",
-  "Title is too long (max 64 bytes)",
-  "Description is too long (max 256 bytes)",
-  "This job is not open anymore",
-  "This job hasn't been taken",
-  "You can't take your own job",
-  "Only the helper on this job can do that",
-  "The deadline must be in the future",
-  "This job's deadline has passed",
-  "The deadline hasn't passed yet",
-  "The work hasn't been marked done",
-  "The review period is over",
-  "The poster can still review the work",
-  "This job is not in dispute",
-  "Only the campus moderator can settle disputes",
+// Same order as TaskError in program/lib.rs (codes 6000, 6001, ...). Each says what happened and what to do.
+const PROGRAM_ERRORS = [
+  "The payment must be more than zero.",
+  "The title is too long. Keep it under 64 characters.",
+  "The details are too long. Keep them under 256 characters.",
+  "This job isn't open anymore. Someone may have just taken it, or the poster cancelled it.",
+  "This job isn't in progress anymore. The board will refresh with its latest state.",
+  "You can't take your own job. Switch to a different wallet to test as a helper.",
+  "Only the helper who took this job can do that.",
+  "The deadline must be in the future. Pick a deadline and try again.",
+  "This job's deadline has passed, so it can't be taken anymore.",
+  "The deadline hasn't passed yet. You can get a refund once it does.",
+  "The helper hasn't marked this job as done yet.",
+  "The review period is over, so it can't be disputed anymore. The helper can now collect the payment.",
+  "The poster can still review the work. You can collect once the review period ends.",
+  "This job isn't in dispute.",
+  "Only the campus moderator can settle disputes.",
 ];
 
-// Turns program errors (custom error 6000+) into readable text.
+// Anchor framework errors that can happen when a job changed or vanished between loading and clicking.
+const ANCHOR_ERRORS: Record<number, string> = {
+  2001: "You're not allowed to do that on this job.",
+  2006: "This job's address doesn't match. Refresh the page and try again.",
+  3012: "This job doesn't exist anymore. It was probably just completed or cancelled.",
+};
+
+// Turns any error (program, wallet, network) into one clear sentence for the person using the app.
 export function friendlyError(e: unknown): string {
-  const text = e instanceof Error ? `${e.message} ${JSON.stringify(e)}` : String(e);
+  const err = e as { name?: string; message?: string; error?: { message?: string }; logs?: string[] } | undefined;
+  const text = [err?.name, err?.message, err?.error?.message, err?.logs?.join(" "), safeJson(e), String(e)].join(" ");
+
   const hex = text.match(/custom program error: 0x([0-9a-f]+)/i);
   const dec = text.match(/"Custom":(\d+)/);
   const code = hex ? parseInt(hex[1], 16) : dec ? Number(dec[1]) : null;
-  if (code !== null && ERRORS[code - 6000]) return ERRORS[code - 6000];
-  if (/rejected/i.test(text)) return "You cancelled the transaction in your wallet.";
-  if (/insufficient|0x1\b/i.test(text)) return "Not enough SOL in your wallet. Get devnet SOL at faucet.solana.com.";
-  return e instanceof Error ? e.message : text;
+  if (code !== null && PROGRAM_ERRORS[code - 6000]) return PROGRAM_ERRORS[code - 6000];
+  if (code !== null && ANCHOR_ERRORS[code]) return ANCHOR_ERRORS[code];
+
+  const has = (re: RegExp) => re.test(text);
+  if (has(/WalletNotReady|not (been )?installed/i))
+    return "That wallet isn't installed in this browser. Install it, then refresh this page.";
+  if (has(/user rejected|rejected the request|denied|declined|cancell?ed by user|WalletWindowClosed/i))
+    return "You cancelled it in your wallet. Nothing was sent.";
+  if (has(/WalletConnection|WalletNotConnected|wallet.*(locked|not connected)/i))
+    return "Couldn't connect to your wallet. Unlock it, make sure it's set to Devnet, and try again.";
+  if (has(/program that does not exist|ProgramAccountNotFound|invalid program/i))
+    return "The escrow program wasn't found. Make sure your wallet is switched to Devnet.";
+  if (has(/insufficient (funds|lamports)|no record of a prior credit|\b0x1\b/i))
+    return "Not enough SOL in this wallet on Devnet. Get free test SOL at faucet.solana.com, then try again.";
+  if (has(/blockhash not found|block height exceeded|expired|didn't confirm/i))
+    return "The network took too long and the transaction expired. Nothing was charged. Please try again.";
+  if (has(/\b429\b|too many requests|rate.?limit/i))
+    return "The Solana network is busy right now. Wait a few seconds and try again.";
+  if (has(/failed to fetch|network ?error|network request failed|ERR_|timed? ?out|ECONN/i))
+    return "Can't reach the Solana network. Check your internet connection and try again.";
+  if (has(/WalletSignTransaction|WalletSendTransaction/i))
+    return `Your wallet couldn't send the transaction${err?.error?.message ? `: ${err.error.message}` : ""}. Try again, or reconnect your wallet.`;
+
+  const message = err?.message || String(e);
+  return `Something went wrong: ${message.length > 160 ? `${message.slice(0, 160)}…` : message}`;
 }
+
+function safeJson(v: unknown) {
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return "";
+  }
+}
+
+// Network cost estimate for posting a job: the job account's storage deposit (refunded when the
+// job closes) plus fees. Used to warn before opening the wallet.
+export const POSTING_COST_SOL = 0.0045;
+
+// Window event used to show wallet errors (raised in Providers) on the board.
+export const WALLET_ERROR_EVENT = "campus-tasks:wallet-error";
 
 export const explorerTx = (sig: string) => `https://explorer.solana.com/tx/${sig}?cluster=devnet`;
 export const short = (k: PublicKey) => `${k.toBase58().slice(0, 4)}…${k.toBase58().slice(-4)}`;
